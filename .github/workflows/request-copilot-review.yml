@@ -13,9 +13,58 @@ concurrency:
 
 jobs:
   request:
-    if: ${{ !github.event.pull_request.draft }}
-    uses: refinerycalc/.github/.github/workflows/request-copilot-reviews.yml@main
-    with:
-      pull_request: ${{ github.event.pull_request.number }}
-    secrets:
-      token: ${{ secrets.STALE_PR_TOKEN }}
+    # Pull requests from forks do not receive the token.
+    if: ${{ !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.STALE_PR_TOKEN }}
+      REPO: ${{ github.repository }}
+      PULL_REQUEST: ${{ github.event.pull_request.number }}
+      COPILOT_REVIEWER: copilot-pull-request-reviewer[bot]
+    steps:
+      - name: Request a Copilot review if the latest commit has none
+        run: |
+          set -euo pipefail
+
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "::error::The STALE_PR_TOKEN secret is not available to this repository"
+            exit 1
+          fi
+
+          # Give the ruleset's own automatic request time to appear before deciding one is missing.
+          sleep 15
+
+          read -r state draft head_sha < <(gh api "repos/${REPO}/pulls/${PULL_REQUEST}" \
+            --jq '"\(.state) \(.draft) \(.head.sha)"')
+          if [ "$state" != "open" ] || [ "$draft" != "false" ]; then
+            exit 0
+          fi
+
+          reviewed=$(gh api "repos/${REPO}/pulls/${PULL_REQUEST}/reviews?per_page=100" --paginate \
+            | jq -s --arg bot "$COPILOT_REVIEWER" --arg sha "$head_sha" \
+                '[.[][] | select(.user.login == $bot and .commit_id == $sha)] | length')
+          if [ "$reviewed" != "0" ]; then
+            echo "Copilot has already reviewed ${head_sha:0:7}"
+            exit 0
+          fi
+
+          # A request made after Copilot's last review and within the past hour is still in progress.
+          pending_cutoff=$(date -u -d '60 minutes ago' +%Y-%m-%dT%H:%M:%SZ)
+          pending=$(gh api "repos/${REPO}/issues/${PULL_REQUEST}/timeline?per_page=100" --paginate \
+            | jq -s --arg bot "$COPILOT_REVIEWER" --arg cutoff "$pending_cutoff" '
+                [.[][]] as $events
+                | ([$events[]
+                    | select(.event == "reviewed" and (.user.login == "Copilot" or .user.login == $bot))
+                    | .submitted_at] | max // "") as $last_review
+                | [$events[]
+                    | select(.event == "review_requested" and .requested_reviewer.login == "Copilot"
+                             and .created_at > $cutoff and .created_at > $last_review)]
+                | length')
+          if [ "$pending" != "0" ]; then
+            echo "A Copilot review of ${head_sha:0:7} is already in progress"
+            exit 0
+          fi
+
+          gh api -X POST "repos/${REPO}/pulls/${PULL_REQUEST}/requested_reviewers" \
+            -f "reviewers[]=${COPILOT_REVIEWER}" > /dev/null
+          echo "Requested a Copilot review of ${head_sha:0:7}"
